@@ -1,4 +1,4 @@
-use crate::video::uvc::XuControl;
+use crate::video::uvc::{XuControl, descriptor};
 
 use std::io::{Error, Result};
 use std::os::fd::AsFd;
@@ -79,13 +79,43 @@ impl Device {
         Ok(device)
     }
 
+    /// Reads MSXU `(unit, selector)` candidates for this device from Linux sysfs descriptors.
+    ///
+    /// Returns an empty list if the device was opened from a raw file descriptor,
+    /// descriptors are unavailable/unreadable, or no MSXU unit is present on this interface.
+    pub fn msxu_ir_candidates(&self) -> Vec<descriptor::ControlCandidate> {
+        self.path
+            .as_deref()
+            .map(descriptor::read_msxu_ir_candidates_for_device)
+            .unwrap_or_default()
+    }
+
+    /// Probes only the specified `(unit, selector)` candidates without running an exhaustive scan.
+    pub fn find_controls(&self, candidates: &[descriptor::ControlCandidate]) -> Vec<XuControl> {
+        let mut controls = Vec::new();
+        for candidate in candidates {
+            if let Ok(control) = self.find_control(candidate.unit, candidate.selector) {
+                controls.push(control);
+            }
+        }
+        controls
+    }
+
     /// Tries to get all the control descriptions of the device.
-    /// An empty list will be returned if the device no controls can be found
+    /// An empty list will be returned if no controls can be found.
     pub fn controls(&self) -> Vec<XuControl> {
+        self.controls_excluding(&[])
+    }
+
+    /// Tries to get all control descriptions except those matching `(unit, selector)` in `excluded`.
+    pub fn controls_excluding(&self, excluded: &[(u8, u8)]) -> Vec<XuControl> {
         let mut controls = Vec::new();
         // Search for all possible combination of unit and selector
         for unit in 0..255 {
             for selector in 0..255 {
+                if excluded.contains(&(unit, selector)) {
+                    continue;
+                }
                 if let Ok(control) = self.find_control(unit, selector) {
                     controls.push(control)
                 }

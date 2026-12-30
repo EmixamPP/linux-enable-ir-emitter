@@ -1,3 +1,5 @@
+pub mod descriptor;
+
 mod device;
 pub use device::*;
 
