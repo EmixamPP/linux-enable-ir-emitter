@@ -133,11 +133,17 @@ impl Enabler {
     }
 
     /// Probes prioritized MSXU descriptor candidates first without issuing an exhaustive scan.
-    /// Blacklisted `(unit, selector)` pairs are skipped before querying the device.
-    fn msxu_controls(&self) -> Vec<XuControl> {
-        let candidates: Vec<ControlCandidate> = self
-            .device
-            .msxu_ir_candidates()
+    ///
+    /// Returns `(controls_to_try, excluded_pairs)` where `excluded_pairs` contains every MSXU
+    /// `(unit, selector)` candidate seen (including blacklisted, read-only, unqueryable, and
+    /// probed candidates) so the exhaustive fallback never probes or re-probes them.
+    fn msxu_controls(&self) -> (Vec<XuControl>, Vec<(u8, u8)>) {
+        let all_candidates = self.device.msxu_ir_candidates();
+        let excluded: Vec<(u8, u8)> = all_candidates
+            .iter()
+            .map(|c| (c.unit, c.selector))
+            .collect();
+        let candidates: Vec<ControlCandidate> = all_candidates
             .into_iter()
             .filter(|c| {
                 if self
@@ -156,13 +162,14 @@ impl Enabler {
             })
             .collect();
         if candidates.is_empty() {
-            return Vec::new();
+            return (Vec::new(), excluded);
         }
         log::info!(
             "Prioritizing {} MSXU descriptor candidate(s) before exhaustive search.",
             candidates.len()
         );
-        self.filter_controls(self.device.find_controls(&candidates))
+        let controls = self.filter_controls(self.device.find_controls(&candidates));
+        (controls, excluded)
     }
 
     /// Gets all writable, non-blacklisted controls from the device, excluding already-tried pairs.
@@ -172,9 +179,9 @@ impl Enabler {
 
     /// Tries each control in `controls`.
     ///
-    /// Returns `Ok(true)` if all required emitters have been enabled,
-    /// `Ok(false)` if none of the remaining controls satisfied `self.emitters`,
-    /// or `Err(_)` if the search must stop (abort, reset failure, or channel error).
+    /// Returns `Ok(true)` if the search has finished (all required emitters were enabled
+    /// or the user aborted), `Ok(false)` if none of the remaining controls satisfied all
+    /// `self.emitters`, or `Err(_)` on a reset failure or communication channel error.
     async fn run_controls(&mut self, controls: &mut [XuControl]) -> Result<bool> {
         for ctrl in controls {
             match self.try_control(ctrl).await {
@@ -234,11 +241,7 @@ impl Enabler {
         }
 
         // Fast path: try MSXU candidates from the USB descriptor before scanning 0..255 x 0..255.
-        let mut msxu_controls = tokio::task::block_in_place(|| self.msxu_controls());
-        let tried: Vec<(u8, u8)> = msxu_controls
-            .iter()
-            .map(|c| (c.unit(), c.selector()))
-            .collect();
+        let (mut msxu_controls, tried) = tokio::task::block_in_place(|| self.msxu_controls());
         if !msxu_controls.is_empty() {
             self.send(Message::Controls(msxu_controls.clone())).await?;
             if self.run_controls(&mut msxu_controls).await? {
@@ -396,7 +399,23 @@ mod tests {
     struct MockDevice {
         msxu_candidates: Vec<ControlCandidate>,
         controls: Vec<XuControl>,
+        fail_apply_value: Option<(u8, u8, Vec<u8>)>,
         state: Arc<Mutex<MockState>>,
+    }
+
+    impl MockDevice {
+        fn new(
+            msxu_candidates: Vec<ControlCandidate>,
+            controls: Vec<XuControl>,
+            state: Arc<Mutex<MockState>>,
+        ) -> Self {
+            Self {
+                msxu_candidates,
+                controls,
+                fail_apply_value: None,
+                state,
+            }
+        }
     }
 
     impl ControlDevice for MockDevice {
@@ -438,6 +457,13 @@ mod tests {
                 ctrl.selector(),
                 ctrl.cur().to_vec(),
             ));
+            if let Some((u, s, ref val)) = self.fail_apply_value
+                && ctrl.unit() == u
+                && ctrl.selector() == s
+                && ctrl.cur() == val.as_slice()
+            {
+                return Err(std::io::Error::other("simulated reset failure"));
+            }
             Ok(())
         }
     }
@@ -471,17 +497,17 @@ mod tests {
     #[serial]
     async fn test_msxu_candidate_tried_first_and_skips_exhaustive_search() {
         let state = Arc::new(Mutex::new(MockState::default()));
-        let mock = MockDevice {
-            msxu_candidates: vec![ControlCandidate {
+        let mock = MockDevice::new(
+            vec![ControlCandidate {
                 unit: 14,
                 selector: 0x06,
             }],
-            controls: vec![
+            vec![
                 make_ctrl(4, 10, vec![0], vec![2], true),
                 make_ctrl(14, 0x06, vec![0], vec![2], true),
             ],
-            state: Arc::clone(&state),
-        };
+            Arc::clone(&state),
+        );
         let (mut enabler, mut req_rx, resp_tx) = make_enabler("/dev/video_msxu_success", mock, 2);
 
         let task = tokio::spawn(async move { enabler.configure().await });
@@ -521,17 +547,17 @@ mod tests {
     #[serial]
     async fn test_msxu_failure_falls_back_to_exhaustive_without_retrying() {
         let state = Arc::new(Mutex::new(MockState::default()));
-        let mock = MockDevice {
-            msxu_candidates: vec![ControlCandidate {
+        let mock = MockDevice::new(
+            vec![ControlCandidate {
                 unit: 7,
                 selector: 0x06,
             }],
-            controls: vec![
+            vec![
                 make_ctrl(7, 0x06, vec![0], vec![1], true),
                 make_ctrl(4, 2, vec![0], vec![1], true),
             ],
-            state: Arc::clone(&state),
-        };
+            Arc::clone(&state),
+        );
         let (mut enabler, mut req_rx, resp_tx) = make_enabler("/dev/video_msxu_fallback", mock, 2);
 
         let task = tokio::spawn(async move { enabler.configure().await });
@@ -586,11 +612,11 @@ mod tests {
     #[serial]
     async fn test_no_msxu_descriptor_goes_straight_to_exhaustive_search() {
         let state = Arc::new(Mutex::new(MockState::default()));
-        let mock = MockDevice {
-            msxu_candidates: vec![],
-            controls: vec![make_ctrl(4, 2, vec![0], vec![1], true)],
-            state: Arc::clone(&state),
-        };
+        let mock = MockDevice::new(
+            vec![],
+            vec![make_ctrl(4, 2, vec![0], vec![1], true)],
+            Arc::clone(&state),
+        );
         let (mut enabler, mut req_rx, resp_tx) = make_enabler("/dev/video_no_msxu", mock, 2);
 
         let task = tokio::spawn(async move { enabler.configure().await });
@@ -622,17 +648,17 @@ mod tests {
     #[serial]
     async fn test_abort_during_msxu_does_not_fall_back() {
         let state = Arc::new(Mutex::new(MockState::default()));
-        let mock = MockDevice {
-            msxu_candidates: vec![ControlCandidate {
+        let mock = MockDevice::new(
+            vec![ControlCandidate {
                 unit: 14,
                 selector: 0x06,
             }],
-            controls: vec![
+            vec![
                 make_ctrl(14, 0x06, vec![0], vec![2], true),
                 make_ctrl(4, 2, vec![0], vec![1], true),
             ],
-            state: Arc::clone(&state),
-        };
+            Arc::clone(&state),
+        );
         let (mut enabler, mut req_rx, resp_tx) = make_enabler("/dev/video_msxu_abort", mock, 2);
 
         let task = tokio::spawn(async move { enabler.configure().await });
@@ -670,17 +696,17 @@ mod tests {
         cfg.save().unwrap();
 
         let state = Arc::new(Mutex::new(MockState::default()));
-        let mock = MockDevice {
-            msxu_candidates: vec![ControlCandidate {
+        let mock = MockDevice::new(
+            vec![ControlCandidate {
                 unit: 14,
                 selector: 0x06,
             }],
-            controls: vec![
+            vec![
                 make_ctrl(14, 0x06, vec![0], vec![1], true),
                 make_ctrl(4, 2, vec![0], vec![1], true),
             ],
-            state: Arc::clone(&state),
-        };
+            Arc::clone(&state),
+        );
         let (req_tx, mut req_rx) = mpsc::channel(32);
         let (resp_tx, resp_rx) = mpsc::channel(32);
         let mut enabler = Enabler {
@@ -720,5 +746,165 @@ mod tests {
             "blacklisted MSXU candidate must not be probed via GET/SET queries"
         );
         assert!(state.exhaustive_called);
+        assert_eq!(
+            state.exhaustive_excluded,
+            vec![(14, 0x06)],
+            "blacklisted MSXU candidate must also be excluded from exhaustive fallback scan"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_readonly_msxu_candidate_not_reprobed_in_fallback() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mock = MockDevice::new(
+            vec![ControlCandidate {
+                unit: 14,
+                selector: 0x06,
+            }],
+            vec![
+                make_ctrl(14, 0x06, vec![0], vec![1], false),
+                make_ctrl(4, 2, vec![0], vec![1], true),
+            ],
+            Arc::clone(&state),
+        );
+        let (mut enabler, mut req_rx, resp_tx) = make_enabler("/dev/video_msxu_readonly", mock, 2);
+
+        let task = tokio::spawn(async move { enabler.configure().await });
+
+        assert!(matches!(req_rx.recv().await, Some(Message::IsIrWorking)));
+        resp_tx.send(IsIrWorking::No).await.unwrap();
+        match req_rx.recv().await {
+            Some(Message::Controls(ctrls)) => {
+                assert_eq!(ctrls.len(), 1);
+                assert_eq!((ctrls[0].unit(), ctrls[0].selector()), (4, 2));
+            }
+            other => panic!("expected fallback Controls message, got {other:?}"),
+        }
+        assert!(matches!(
+            req_rx.recv().await,
+            Some(Message::UpdateControl(_))
+        ));
+        assert!(matches!(req_rx.recv().await, Some(Message::IsIrWorking)));
+        resp_tx.send(IsIrWorking::Yes).await.unwrap();
+        assert!(matches!(req_rx.recv().await, Some(Message::Success)));
+
+        task.await.unwrap().unwrap();
+        let state = state.lock().unwrap();
+        assert!(state.exhaustive_called);
+        assert_eq!(state.exhaustive_excluded, vec![(14, 0x06)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_reset_failure_during_msxu_blacklists_and_stops_without_fallback() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut mock = MockDevice::new(
+            vec![ControlCandidate {
+                unit: 14,
+                selector: 0x06,
+            }],
+            vec![
+                make_ctrl(14, 0x06, vec![0], vec![1], true),
+                make_ctrl(4, 2, vec![0], vec![1], true),
+            ],
+            Arc::clone(&state),
+        );
+        // Fail when attempting to reset (14, 0x06) back to its initial value [0].
+        mock.fail_apply_value = Some((14, 0x06, vec![0]));
+        let dev = "/dev/video_msxu_reset_fail";
+        let (mut enabler, mut req_rx, resp_tx) = make_enabler(dev, mock, 2);
+
+        let task = tokio::spawn(async move { enabler.configure().await });
+
+        assert!(matches!(req_rx.recv().await, Some(Message::IsIrWorking)));
+        resp_tx.send(IsIrWorking::No).await.unwrap();
+        assert!(matches!(req_rx.recv().await, Some(Message::Controls(_))));
+        assert!(matches!(
+            req_rx.recv().await,
+            Some(Message::UpdateControl(_))
+        ));
+        assert!(matches!(req_rx.recv().await, Some(Message::IsIrWorking)));
+        resp_tx.send(IsIrWorking::No).await.unwrap();
+        assert!(matches!(req_rx.recv().await, Some(Message::Failure)));
+
+        let err = task.await.unwrap().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("impossible to reset the control"),
+            "unexpected error: {err:#}"
+        );
+        let state = state.lock().unwrap();
+        assert!(
+            !state.exhaustive_called,
+            "reset failure during MSXU must not trigger exhaustive search"
+        );
+        // Verify the failed control was persisted to the blacklist on Drop.
+        let reloaded = Configuration::new(dev);
+        assert!(reloaded.is_unit_selector_blacklisted(14, 0x06));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_multi_emitter_msxu_enables_first_fallback_enables_second() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mock = MockDevice::new(
+            vec![ControlCandidate {
+                unit: 14,
+                selector: 0x06,
+            }],
+            vec![
+                make_ctrl(14, 0x06, vec![0], vec![1], true),
+                make_ctrl(4, 2, vec![0], vec![1], true),
+            ],
+            Arc::clone(&state),
+        );
+        let dev = "/dev/video_msxu_two_emitters";
+        let (mut enabler, mut req_rx, resp_tx) = make_enabler(dev, mock, 2);
+        enabler.emitters = 2;
+
+        let task = tokio::spawn(async move { enabler.configure().await });
+
+        // Initial check: neither emitter is working.
+        assert!(matches!(req_rx.recv().await, Some(Message::IsIrWorking)));
+        resp_tx.send(IsIrWorking::No).await.unwrap();
+
+        // Fast path enables emitter #1.
+        match req_rx.recv().await {
+            Some(Message::Controls(ctrls)) => {
+                assert_eq!(ctrls.len(), 1);
+                assert_eq!((ctrls[0].unit(), ctrls[0].selector()), (14, 0x06));
+            }
+            other => panic!("expected MSXU Controls message, got {other:?}"),
+        }
+        assert!(matches!(
+            req_rx.recv().await,
+            Some(Message::UpdateControl(_))
+        ));
+        assert!(matches!(req_rx.recv().await, Some(Message::IsIrWorking)));
+        resp_tx.send(IsIrWorking::Yes).await.unwrap();
+
+        // Still 1 emitter left -> fallback excludes (14, 0x06) and enables emitter #2.
+        match req_rx.recv().await {
+            Some(Message::Controls(ctrls)) => {
+                assert_eq!(ctrls.len(), 1);
+                assert_eq!((ctrls[0].unit(), ctrls[0].selector()), (4, 2));
+            }
+            other => panic!("expected fallback Controls message, got {other:?}"),
+        }
+        assert!(matches!(
+            req_rx.recv().await,
+            Some(Message::UpdateControl(_))
+        ));
+        assert!(matches!(req_rx.recv().await, Some(Message::IsIrWorking)));
+        resp_tx.send(IsIrWorking::Yes).await.unwrap();
+        assert!(matches!(req_rx.recv().await, Some(Message::Success)));
+
+        task.await.unwrap().unwrap();
+        let state = state.lock().unwrap();
+        assert!(state.exhaustive_called);
+        assert_eq!(state.exhaustive_excluded, vec![(14, 0x06)]);
+
+        let saved = Configuration::new(dev).get_savelist();
+        assert_eq!(saved.len(), 2);
     }
 }
