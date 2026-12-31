@@ -307,9 +307,14 @@ impl Configuration {
 
     /// Returns true if the control is blacklisted.
     pub fn is_blacklisted(&self, control: &XuControl) -> bool {
+        self.is_unit_selector_blacklisted(control.unit(), control.selector())
+    }
+
+    /// Returns true if the given `(unit, selector)` pair is blacklisted.
+    pub fn is_unit_selector_blacklisted(&self, unit: u8, selector: u8) -> bool {
         self.blacklist
             .iter()
-            .any(|bc| bc.unit == control.unit() && bc.selector == control.selector())
+            .any(|bc| bc.unit == unit && bc.selector == selector)
     }
 
     /// Returns the list of saved controls.
